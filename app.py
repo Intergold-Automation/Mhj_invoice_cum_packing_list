@@ -1,9 +1,6 @@
-import io
-import zipfile
 import pandas as pd
 import streamlit as st
-import openpyxl
-from openpyxl.utils import column_index_from_string
+from backend import create_zip_bundle, get_sheet_names, run_invoice_update
 
 st.set_page_config(
     page_title="MHJ Invoice Packing list",
@@ -18,76 +15,6 @@ st.markdown(
 )
 
 
-def get_sheet_names(uploaded_file, fallback):
-    if uploaded_file is not None:
-        try:
-            wb = openpyxl.load_workbook(uploaded_file, read_only=True)
-            names = wb.sheetnames
-            uploaded_file.seek(0)
-            return names
-        except Exception:
-            uploaded_file.seek(0)
-    return fallback
-
-
-def process_single_invoice(
-    file_b,
-    po_lookup,
-    col_mappings,
-    selected_sheet_b,
-    po_idx_b,
-    start_row_b,
-):
-    file_b.seek(0)
-    wb_b = openpyxl.load_workbook(file_b, data_only=False)
-    ws_b = (
-        wb_b[selected_sheet_b]
-        if selected_sheet_b in wb_b.sheetnames
-        else wb_b.active
-    )
-
-    updated_count = 0
-    missing_records = []
-
-    for r in range(start_row_b, ws_b.max_row + 1):
-        po_val = ws_b.cell(row=r, column=po_idx_b).value
-        if po_val is None or not str(po_val).strip():
-            continue
-
-        po_key = str(po_val).strip()
-        if po_key in po_lookup:
-            for src_idx, tgt_idx, _, _, _ in col_mappings:
-                cell_val = po_lookup[po_key][src_idx]
-                if isinstance(cell_val, str):
-                    cell_val = cell_val.strip()
-                ws_b.cell(row=r, column=tgt_idx).value = cell_val
-            updated_count += 1
-        else:
-            missing_records.append(
-                {"Row in Invoice": r, "Order / PO Number": po_key}
-            )
-
-    output_buffer = io.BytesIO()
-    wb_b.save(output_buffer)
-    output_buffer.seek(0)
-
-    original_name = file_b.name
-    if original_name.lower().endswith(".xlsx"):
-        output_filename = original_name[:-5] + "_updated.xlsx"
-    elif original_name.lower().endswith(".xlsm"):
-        output_filename = original_name[:-5] + "_updated.xlsm"
-    else:
-        output_filename = f"updated_{original_name}"
-
-    return {
-        "original_name": original_name,
-        "output_filename": output_filename,
-        "buffer": output_buffer,
-        "updated_count": updated_count,
-        "missing_records": missing_records,
-    }
-
-
 def render_workflow_tab(
     tab_key: str,
     uploader_a_label: str,
@@ -99,16 +26,14 @@ def render_workflow_tab(
     default_start_row_b: int,
     default_mappings: list[dict],
 ):
-    # ----------------- 1. File Uploaders -----------------
+    # 1. File Uploaders
     col_file_a, col_file_b = st.columns(2)
-
     with col_file_a:
         file_a = st.file_uploader(
             uploader_a_label,
             type=["xlsx", "xlsm"],
             key=f"{tab_key}_file_a",
         )
-
     with col_file_b:
         files_b = st.file_uploader(
             uploader_b_label,
@@ -117,7 +42,7 @@ def render_workflow_tab(
             key=f"{tab_key}_files_b",
         )
 
-    # ----------------- 2. Settings & Coordinate Configuration -----------------
+    # 2. Coordinate & Sheet Settings
     st.markdown("---")
     st.subheader("⚙️ Coordinate & Mapping Settings")
 
@@ -184,15 +109,14 @@ def render_workflow_tab(
             key=f"{tab_key}_start_row_b",
         )
 
-    # ----------------- 3. Column Mapping Table -----------------
+    # 3. Editable Column Mapping Table
     st.markdown("#### 🔄 Column Mappings (File A ➔ File B)")
     st.caption(
         "Define which column in File A maps to which column in File B. You can modify, add, or remove rows below:"
     )
 
-    mapping_df = pd.DataFrame(default_mappings)
     edited_mapping_df = st.data_editor(
-        mapping_df,
+        pd.DataFrame(default_mappings),
         num_rows="dynamic",
         width="stretch",
         key=f"{tab_key}_mapping_editor",
@@ -207,15 +131,13 @@ def render_workflow_tab(
         },
     )
 
-    # ----------------- 4. Processing Engine -----------------
+    # 4. Run Backend & Display Results
     st.markdown("---")
-    process_btn = st.button(
+    if st.button(
         "🚀 Process & Update Invoice File(s)",
         type="primary",
         key=f"{tab_key}_process_btn",
-    )
-
-    if process_btn:
+    ):
         if not file_a or not files_b:
             st.error(
                 "⚠️ Please upload both File A and at least one File B invoice to proceed."
@@ -224,87 +146,35 @@ def render_workflow_tab(
 
         with st.spinner(f"Processing {len(files_b)} invoice file(s)..."):
             try:
-                # 1. Parse and validate column mappings
-                col_mappings = []
-                for _, row in edited_mapping_df.iterrows():
-                    src = str(row["File A Column"]).strip().upper()
-                    tgt = str(row["File B Column"]).strip().upper()
-                    if src and tgt and src != "NONE" and tgt != "NONE":
-                        src_idx = column_index_from_string(src)
-                        tgt_idx = column_index_from_string(tgt)
-                        col_mappings.append(
-                            (
-                                src_idx,
-                                tgt_idx,
-                                src,
-                                tgt,
-                                row.get("Field Description", ""),
-                            )
-                        )
-
-                po_idx_a = column_index_from_string(po_col_a)
-                po_idx_b = column_index_from_string(po_col_b)
-
-                # 2. Read File A (Source) once with evaluated formula values
-                file_a.seek(0)
-                wb_a = openpyxl.load_workbook(file_a, data_only=True)
-                ws_a = (
-                    wb_a[selected_sheet_a]
-                    if selected_sheet_a in wb_a.sheetnames
-                    else wb_a.active
+                summary = run_invoice_update(
+                    file_a=file_a,
+                    files_b=files_b,
+                    sheet_a=selected_sheet_a,
+                    po_col_a=po_col_a,
+                    start_row_a=start_row_a,
+                    sheet_b=selected_sheet_b,
+                    po_col_b=po_col_b,
+                    start_row_b=start_row_b,
+                    mapping_df=edited_mapping_df,
                 )
 
-                po_lookup = {}
-                for r in range(start_row_a, ws_a.max_row + 1):
-                    po_val = ws_a.cell(row=r, column=po_idx_a).value
-                    if po_val is not None:
-                        po_key = str(po_val).strip()
-                        if po_key and po_key not in po_lookup:
-                            po_lookup[po_key] = {
-                                src_idx: ws_a.cell(row=r, column=src_idx).value
-                                for src_idx, _, _, _, _ in col_mappings
-                            }
+                results = summary["results"]
+                total_updated = summary["total_updated"]
+                total_missing = summary["total_missing"]
 
-                # 3. Process every uploaded File B invoice
-                results = []
-                for fb in files_b:
-                    res = process_single_invoice(
-                        file_b=fb,
-                        po_lookup=po_lookup,
-                        col_mappings=col_mappings,
-                        selected_sheet_b=selected_sheet_b,
-                        po_idx_b=po_idx_b,
-                        start_row_b=start_row_b,
-                    )
-                    results.append(res)
-
-                total_updated = sum(r["updated_count"] for r in results)
-                total_missing = sum(len(r["missing_records"]) for r in results)
-
-                # 4. Overall Summary Metrics
                 st.success(
                     f"✅ Processed **{len(results)}** invoice file(s) and updated **{total_updated}** total rows!"
                 )
 
                 m1, m2, m3, m4 = st.columns(4)
-                m1.metric("Indexed Records in File A", len(po_lookup))
+                m1.metric("Indexed Records in File A", summary["indexed_count"])
                 m2.metric("Invoices Processed", len(results))
                 m3.metric("Total Rows Updated", total_updated)
                 m4.metric("Total Unmatched Rows", total_missing)
 
-                # 5. Bulk ZIP download when multiple invoices are uploaded
+                # Bulk ZIP download for multiple invoices
                 if len(results) > 1:
-                    zip_buffer = io.BytesIO()
-                    with zipfile.ZipFile(
-                        zip_buffer, "w", zipfile.ZIP_DEFLATED
-                    ) as zf:
-                        for res in results:
-                            zf.writestr(
-                                res["output_filename"],
-                                res["buffer"].getvalue(),
-                            )
-                    zip_buffer.seek(0)
-
+                    zip_buffer = create_zip_bundle(results)
                     st.download_button(
                         label=f"📦 Download All {len(results)} Updated Files (ZIP)",
                         data=zip_buffer,
@@ -313,7 +183,7 @@ def render_workflow_tab(
                         key=f"{tab_key}_download_all_zip",
                     )
 
-                # 6. Per-file breakdown & individual download buttons
+                # Individual file breakdown
                 st.markdown("#### 📄 Processed Invoice Files")
                 for idx, res in enumerate(results):
                     with st.container(border=True):
@@ -345,10 +215,8 @@ def render_workflow_tab(
                 st.error(f"❌ An error occurred during processing: {str(e)}")
 
 
-# ----------------- Tabs Setup -----------------
-tab_ajinkya, tab_nilesh = st.tabs(
-    ["Tab A : Ajinkya Sir", "Tab B : Nilesh Sir"]
-)
+# ----------------- Tabs & Presets -----------------
+tab_ajinkya, tab_nilesh = st.tabs(["Tab A : Ajinkya Sir", "Tab B : Nilesh Sir"])
 
 with tab_ajinkya:
     ajinkya_mappings = [
