@@ -216,7 +216,7 @@ def render_workflow_tab(
 
 
 # ----------------- Tabs & Presets -----------------
-tab_ajinkya, tab_nilesh = st.tabs(["Tab A : Ajinkya Sir", "Tab B : Nilesh Sir"])
+tab_ajinkya, tab_nilesh = st.tabs(["Tab A : Ajinkya ", "Tab B : Nilesh "])
 
 with tab_ajinkya:
     ajinkya_mappings = [
